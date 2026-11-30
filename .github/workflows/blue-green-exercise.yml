@@ -1,0 +1,44 @@
+name: blue-green-exercise
+
+# Manual only. Runs the timed blue-green benchmark against the live fleet.
+# Needs the repository secrets AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: traffic-shift
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: eu-north-1
+
+      - name: Create placeholder Lambda package
+        run: |
+          mkdir -p "$RUNNER_TEMP/stub"
+          echo "stub" > "$RUNNER_TEMP/stub/stub.txt"
+          (cd "$RUNNER_TEMP/stub" && zip -q "$GITHUB_WORKSPACE/lambda-deployment.zip" stub.txt)
+
+      - name: Terraform init
+        run: terraform init -input=false
+
+      - name: Benchmark blue-green cutover and rollback
+        env:
+          TF_TARGET: aws_lb_listener.http
+        run: ./scripts/benchmark-deployment.sh blue-green
