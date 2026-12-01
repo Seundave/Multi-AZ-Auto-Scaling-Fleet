@@ -122,7 +122,7 @@ reset_aws() {
 
   say "Step 3: Terraform state (forget the removed project resources)"
   tfm init -input=false -no-color >/dev/null || die "terraform init failed"
-  listed=$(tfm state list -lock-timeout=120s) || die "cannot read Terraform state"
+  listed=$(tfm state list) || die "cannot read Terraform state"
   for addr in aws_lb_target_group.app_tg_green aws_lb_listener_rule.green_validation aws_cloudwatch_metric_alarm.unhealthy_targets_green; do
     if grep -qx "$addr" <<<"$listed"; then
       tfm state rm -lock-timeout=120s "$addr" >/dev/null && pass "removed from state: $addr" || fail "state rm failed: $addr"
