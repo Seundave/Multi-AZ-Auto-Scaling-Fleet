@@ -12,7 +12,7 @@ TF_TARGET="${TF_TARGET:-aws_lb_listener.http}"
 
 preflight
 BLUE=$(tg_arn "$TG_BLUE_NAME") || die "Blue target group not found"
-GREEN=$(tg_arn "$TG_GREEN_NAME") || die "Green target group not found: apply the Terraform change first"
+GREEN=$(tg_arn "$TG_GREEN_NAME") || { tg_diag "$TG_GREEN_NAME"; die "Green target group not found: apply the Terraform change first (terraform apply creates it)"; }
 LOG=$(mktemp /tmp/traffic-shift.XXXXXX)
 SHIFTED=0
 

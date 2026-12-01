@@ -32,6 +32,14 @@ tg_arn() {
   echo "$out"
 }
 
+# Prints AWS's real error if a target group lookup failed for a reason other than "not found"
+# (for example a missing IAM permission), so the cause is never hidden.
+tg_diag() {
+  local e
+  e=$(aws elbv2 describe-target-groups --names "$1" 2>&1 >/dev/null) || true
+  if [[ -n "$e" && "$e" != *TargetGroupNotFound* ]]; then printf 'AWS said: %s\n' "$e" >&2; fi
+}
+
 http_code() { curl -s -o /dev/null -m 5 -w '%{http_code}' "$@" 2>/dev/null || true; }
 
 # Sets ALB_URL (looked up, never typed) and checks the load balancer answers 200.

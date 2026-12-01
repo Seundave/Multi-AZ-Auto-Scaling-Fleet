@@ -21,6 +21,17 @@ die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 ask()  { [[ "${YES:-0}" == "1" ]] && return 0; local a; read -r -p "$1 [y/N] " a; [[ "$a" == y* || "$a" == Y* ]]; }
 tfm()  { ( set -o pipefail; terraform "$@" 2>&1 | python3 "$REPO_DIR/scripts/mask.py" ); }
 q()    { aws "$@" 2>/dev/null; }
+# qe: like aws but never hides a real error (AccessDenied, wrong region...). Returns 99 on error.
+qe()   { local o; o=$(aws "$@" 2>&1) || { printf 'AWS error: %s\n' "$o" >&2; return 99; }; printf '%s\n' "$o"; }
+# tg_find NAME: prints the ARN and returns 0 if it exists, returns 1 if it truly does not exist,
+# returns 2 (and prints the AWS message) for any other error, so errors can never look like "absent".
+tg_find() {
+  local o
+  o=$(aws elbv2 describe-target-groups --names "$1" --query 'TargetGroups[0].TargetGroupArn' --output text 2>&1)
+  if [[ "$o" == arn:* ]]; then echo "$o"; return 0
+  elif [[ "$o" == *TargetGroupNotFound* ]]; then return 1
+  else printf 'AWS error while looking up %s: %s\n' "$1" "$o" >&2; return 2; fi
+}
 
 need_tools() {
   local t
@@ -87,7 +98,7 @@ reset_aws() {
   say "Step 2: AWS back to the starting point (only the project additions are removed)"
   q sts get-caller-identity >/dev/null || die "AWS credentials do not work in this terminal"
   [[ -f lambda-deployment.zip ]] || die "lambda-deployment.zip is missing from this folder (it is not in Git); copy it back first"
-  local blue lb listener current rules rule green
+  local blue lb listener current rules rule green rc
   blue=$(q elbv2 describe-target-groups --names "$TG_BLUE" --query 'TargetGroups[0].TargetGroupArn' --output text) || die "Blue target group $TG_BLUE not found: the base fleet is missing"
   lb=$(q elbv2 describe-load-balancers --names "$ALB_NAME" --query 'LoadBalancers[0].LoadBalancerArn' --output text) || die "load balancer not found"
   listener=$(q elbv2 describe-listeners --load-balancer-arn "$lb" --query 'Listeners[?Port==`80`].ListenerArn | [0]' --output text)
@@ -99,23 +110,25 @@ reset_aws() {
     sleep 15
   else pass "listener already points to Blue"; fi
 
-  rules=$(q elbv2 describe-rules --listener-arn "$listener" --query "Rules[?Priority=='10'].RuleArn" --output text)
+  rules=$(qe elbv2 describe-rules --listener-arn "$listener" --query "Rules[?Priority=='10'].RuleArn" --output text) || die "cannot read listener rules"
   for rule in $rules; do
-    q elbv2 delete-rule --rule-arn "$rule" >/dev/null && pass "listener rule (priority 10) deleted" || fail "could not delete the listener rule"
+    qe elbv2 delete-rule --rule-arn "$rule" >/dev/null && pass "listener rule (priority 10) deleted" || fail "could not delete the listener rule"
   done
 
-  if green=$(q elbv2 describe-target-groups --names "$TG_GREEN" --query 'TargetGroups[0].TargetGroupArn' --output text); then
-    ids=$(q elbv2 describe-target-health --target-group-arn "$green" --query 'TargetHealthDescriptions[].Target.Id' --output text)
+  green=$(tg_find "$TG_GREEN"); rc=$?
+  if [[ $rc -eq 2 ]]; then die "cannot look up the Green target group (see the AWS error above). Fix the permission or region first"; fi
+  if [[ $rc -eq 0 ]]; then
+    ids=$(qe elbv2 describe-target-health --target-group-arn "$green" --query 'TargetHealthDescriptions[].Target.Id' --output text) || die "cannot read Green targets"
     if [[ -n "$ids" ]]; then
       targets=(); for id in $ids; do targets+=("Id=$id,Port=8080"); done
-      q elbv2 deregister-targets --target-group-arn "$green" --targets "${targets[@]}" >/dev/null && pass "Green targets deregistered"
+      qe elbv2 deregister-targets --target-group-arn "$green" --targets "${targets[@]}" >/dev/null && pass "Green targets deregistered" || fail "could not deregister Green targets"
     fi
     deleted=0
     for _ in 1 2 3 4 5 6; do
-      if q elbv2 delete-target-group --target-group-arn "$green" >/dev/null; then deleted=1; break; fi
+      if qe elbv2 delete-target-group --target-group-arn "$green" >/dev/null 2>&1; then deleted=1; break; fi
       sleep 10
     done
-    [[ $deleted == 1 ]] && pass "Green target group deleted" || fail "Green target group could not be deleted (still in use?)"
+    if [[ $deleted == 1 ]]; then pass "Green target group deleted"; else fail "Green target group could not be deleted:"; aws elbv2 delete-target-group --target-group-arn "$green" 2>&1 | sed 's/^/          /'; fi
   else pass "no Green target group present"; fi
 
   q cloudwatch delete-alarms --alarm-names "$GREEN_ALARM" >/dev/null && pass "Green alarm absent/deleted"
@@ -145,14 +158,17 @@ verify() {
   [[ -f lambda-deployment.zip ]] && pass "lambda-deployment.zip present" || fail "lambda-deployment.zip missing"
   docker image inspect grafana/k6 >/dev/null 2>&1 && pass "docker image grafana/k6 present" || fail "run: docker pull grafana/k6"
 
-  local blue lb listener current url code states azs
+  local blue lb listener current url code states azs rc r10
   blue=$(q elbv2 describe-target-groups --names "$TG_BLUE" --query 'TargetGroups[0].TargetGroupArn' --output text) || { fail "Blue target group missing"; return; }
-  q elbv2 describe-target-groups --names "$TG_GREEN" >/dev/null && fail "Green target group exists" || pass "no Green target group"
+  tg_find "$TG_GREEN" >/dev/null; rc=$?
+  if [[ $rc -eq 0 ]]; then fail "Green target group multi-az-app-tg-green STILL EXISTS"
+  elif [[ $rc -eq 1 ]]; then pass "no Green target group"
+  else fail "could not check for the Green target group (AWS error shown above)"; fi
   lb=$(q elbv2 describe-load-balancers --names "$ALB_NAME" --query 'LoadBalancers[0].LoadBalancerArn' --output text)
   listener=$(q elbv2 describe-listeners --load-balancer-arn "$lb" --query 'Listeners[?Port==`80`].ListenerArn | [0]' --output text)
   current=$(q elbv2 describe-listeners --listener-arns "$listener" --query 'Listeners[0].DefaultActions[0].TargetGroupArn' --output text)
   [[ "$current" == "$blue" ]] && pass "listener forwards to Blue" || fail "listener does not forward to Blue"
-  [[ -z "$(q elbv2 describe-rules --listener-arn "$listener" --query "Rules[?Priority=='10'].RuleArn" --output text)" ]] && pass "no extra listener rule" || fail "listener rule priority 10 exists"
+  r10=$(qe elbv2 describe-rules --listener-arn "$listener" --query "Rules[?Priority=='10'].RuleArn" --output text) && { [[ -z "$r10" ]] && pass "no extra listener rule" || fail "listener rule priority 10 exists"; } || fail "could not read listener rules"
   n=$(q cloudwatch describe-alarms --alarm-names "$GREEN_ALARM" --query 'MetricAlarms | length(@)' --output text)
   [[ "$n" == "0" ]] && pass "no Green alarm" || fail "Green alarm exists"
   url="http://$(q elbv2 describe-load-balancers --names "$ALB_NAME" --query 'LoadBalancers[0].DNSName' --output text)"

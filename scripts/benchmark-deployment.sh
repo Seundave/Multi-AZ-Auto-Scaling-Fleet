@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: [KEEP_GREEN=1] ./scripts/benchmark-deployment.sh blue-green
+# Usage: [KEEP_GREEN=0 to remove Green afterwards] ./scripts/benchmark-deployment.sh blue-green
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib-common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib-probe.sh"
@@ -17,7 +17,7 @@ sleep 5
 cut=$(sed -n 's/^Shift to green took \([0-9]*\)s.*/\1/p' "$T1")
 echo "holding on Green for 20 seconds"; sleep 20
 
-if [[ -n "${KEEP_GREEN:-}" ]]; then dereg=0; else dereg=1; fi
+if [[ "${KEEP_GREEN:-1}" == "1" ]]; then dereg=0; else dereg=1; fi
 DEREGISTER_GREEN=$dereg "$SCRIPT_DIR/traffic-shift.sh" blue 2>&1 | tee "$T2"
 back=$(sed -n 's/^Shift to blue took \([0-9]*\)s.*/\1/p' "$T2")
 echo "waiting 20 seconds after the rollback"; sleep 20
