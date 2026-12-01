@@ -66,3 +66,26 @@ resource "aws_cloudwatch_metric_alarm" "low_capacity" {
 
   alarm_actions = [aws_sns_topic.fleet_alerts.arn]
 }
+
+resource "aws_cloudwatch_metric_alarm" "unhealthy_targets_green" {
+  alarm_name        = "multi-az-fleet-unhealthy-targets-green"
+  alarm_description = "Alert when the Green target group has unhealthy instances."
+
+  namespace   = "AWS/ApplicationELB"
+  metric_name = "UnHealthyHostCount"
+  statistic   = "Maximum"
+  period      = 60
+
+  dimensions = {
+    TargetGroup  = aws_lb_target_group.app_tg_green.arn_suffix
+    LoadBalancer = aws_lb.app_alb.arn_suffix
+  }
+
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+
+  alarm_actions = [aws_sns_topic.fleet_alerts.arn]
+}
